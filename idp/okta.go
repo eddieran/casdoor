@@ -16,12 +16,15 @@ package idp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"time"
 
+	"github.com/lestrrat-go/jwx/jwk"
+	"github.com/lestrrat-go/jwx/jwt"
 	"golang.org/x/oauth2"
 )
 
@@ -131,6 +134,10 @@ func (idp *OktaIdProvider) GetToken(code string) (*oauth2.Token, error) {
 		RefreshToken: pToken.RefreshToken,
 		Expiry:       time.Unix(time.Now().Unix()+int64(pToken.ExpiresIn), 0),
 	}
+	// Stash the id_token alongside the access_token so GetUserInfo can validate
+	// it per OIDC Core 1.0 §3.1.3.7. Without this, the id_token is dropped on
+	// the floor and there's no authoritative claim source for the identity.
+	token = token.WithExtra(map[string]interface{}{"id_token": pToken.IdToken})
 	return token, nil
 }
 
@@ -164,7 +171,17 @@ type OktaUserInfo struct {
 
 // GetUserInfo use token to get user profile
 // get more details via: https://developer.okta.com/docs/reference/api/oidc/#userinfo
+//
+// The id_token MUST be validated per OIDC Core 1.0 §3.1.3.7 (signature, aud,
+// iss, exp) BEFORE the userinfo response is consulted. Per §5.3.2, the
+// userinfo response's `sub` MUST match the verified id_token's `sub`, or the
+// userinfo response MUST be discarded.
 func (idp *OktaIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
+	verifiedSub, err := idp.verifyIdToken(token)
+	if err != nil {
+		return nil, err
+	}
+
 	req, err := http.NewRequest("GET", fmt.Sprintf("%s/v1/userinfo", idp.Host), nil)
 	if err != nil {
 		return nil, err
@@ -196,6 +213,11 @@ func (idp *OktaIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
 		return nil, err
 	}
 
+	// OIDC Core 1.0 §5.3.2: userinfo `sub` MUST match the id_token `sub`.
+	if oktaUserInfo.Sub != verifiedSub {
+		return nil, fmt.Errorf("okta: userinfo sub %q does not match id_token sub %q", oktaUserInfo.Sub, verifiedSub)
+	}
+
 	// Convert raw claims to string map for Extra field
 	extra := make(map[string]string)
 	for k, v := range rawClaims {
@@ -218,7 +240,7 @@ func (idp *OktaIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
 	}
 
 	userInfo := UserInfo{
-		Id:          oktaUserInfo.Sub,
+		Id:          verifiedSub, // authoritative from validated id_token
 		Username:    oktaUserInfo.PreferredUsername,
 		DisplayName: oktaUserInfo.Name,
 		Email:       oktaUserInfo.Email,
@@ -226,4 +248,48 @@ func (idp *OktaIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
 		Extra:       extra,
 	}
 	return &userInfo, nil
+}
+
+// verifyIdToken validates the id_token returned by the Okta token endpoint
+// per OIDC Core 1.0 §3.1.3.7. Returns the verified `sub` claim, which becomes
+// the authoritative subject identifier. The Okta JWKS is fetched from the
+// well-known /v1/keys endpoint and keys are matched to the JWT header by kid.
+func (idp *OktaIdProvider) verifyIdToken(token *oauth2.Token) (string, error) {
+	rawIdToken, _ := token.Extra("id_token").(string)
+	if rawIdToken == "" {
+		return "", errors.New("okta: token response did not include an id_token")
+	}
+
+	resp, err := idp.Client.Get(fmt.Sprintf("%s/v1/keys", idp.Host))
+	if err != nil {
+		return "", fmt.Errorf("okta: jwks fetch failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("okta: jwks read failed: %w", err)
+	}
+
+	keySet, err := jwk.Parse(body)
+	if err != nil {
+		return "", fmt.Errorf("okta: jwks parse failed: %w", err)
+	}
+
+	idToken, err := jwt.Parse([]byte(rawIdToken),
+		jwt.WithKeySet(keySet),
+		jwt.WithValidate(true),
+		jwt.WithAudience(idp.Config.ClientID),
+		jwt.WithIssuer(idp.Host),
+		jwt.WithAcceptableSkew(60*time.Second),
+	)
+	if err != nil {
+		return "", fmt.Errorf("okta: id_token validation failed: %w", err)
+	}
+
+	sub := idToken.Subject()
+	if sub == "" {
+		return "", errors.New("okta: id_token has empty sub claim")
+	}
+	return sub, nil
 }

@@ -16,12 +16,15 @@ package idp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"time"
 
+	"github.com/lestrrat-go/jwx/jwk"
+	"github.com/lestrrat-go/jwx/jwt"
 	"golang.org/x/oauth2"
 )
 
@@ -93,7 +96,20 @@ func (p *AzureADB2CProvider) GetToken(code string) (*oauth2.Token, error) {
 	return token, nil
 }
 
+// GetUserInfo first validates the id_token per OIDC Core 1.0 §3.1.3.7 against
+// the AzureAD-B2C JWKS, then fetches /openid/v2.0/userinfo for richer claims.
+// Per §5.3.2, the userinfo `sub` MUST match the verified id_token `sub`, or
+// the userinfo response is discarded.
+//
+// Note: token.AccessToken is the id_token here (set in GetToken above) — it
+// also doubles as the bearer for the userinfo call, which is how AzureAD-B2C's
+// userinfo endpoint authenticates the request.
 func (p *AzureADB2CProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
+	verifiedSub, err := p.verifyIdToken(token)
+	if err != nil {
+		return nil, err
+	}
+
 	userInfoEndpoint := fmt.Sprintf("https://%s.b2clogin.com/%s.onmicrosoft.com/%s/openid/v2.0/userinfo", p.Tenant, p.Tenant, p.UserFlow)
 	req, err := http.NewRequest("GET", userInfoEndpoint, nil)
 	if err != nil {
@@ -129,6 +145,12 @@ func (p *AzureADB2CProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error)
 		return nil, err
 	}
 
+	// OIDC Core 1.0 §5.3.2: userinfo `sub` MUST match the id_token `sub`.
+	if userInfo.Id != "" && userInfo.Id != verifiedSub {
+		return nil, fmt.Errorf("azuread_b2c: userinfo sub %q does not match id_token sub %q", userInfo.Id, verifiedSub)
+	}
+	userInfo.Id = verifiedSub // authoritative from validated id_token
+
 	// Convert raw claims to string map for Extra field
 	extra := make(map[string]string)
 	for k, v := range rawClaims {
@@ -152,4 +174,57 @@ func (p *AzureADB2CProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error)
 	userInfo.Extra = extra
 
 	return &userInfo, nil
+}
+
+// verifyIdToken validates the AzureAD-B2C id_token per OIDC Core 1.0 §3.1.3.7.
+// JWKS endpoint and issuer are derived from the configured tenant and user
+// flow. Returns the validated `sub` claim.
+func (p *AzureADB2CProvider) verifyIdToken(token *oauth2.Token) (string, error) {
+	if token == nil || token.AccessToken == "" {
+		return "", errors.New("azuread_b2c: missing id_token")
+	}
+	rawIdToken := token.AccessToken // GetToken aliases id_token to AccessToken
+
+	jwksURL := fmt.Sprintf("https://%s.b2clogin.com/%s.onmicrosoft.com/%s/discovery/v2.0/keys", p.Tenant, p.Tenant, p.UserFlow)
+	resp, err := p.Client.Get(jwksURL)
+	if err != nil {
+		return "", fmt.Errorf("azuread_b2c: jwks fetch failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("azuread_b2c: jwks read failed: %w", err)
+	}
+
+	keySet, err := jwk.Parse(body)
+	if err != nil {
+		return "", fmt.Errorf("azuread_b2c: jwks parse failed: %w", err)
+	}
+
+	// NOTE: AzureAD-B2C's id_token `iss` claim format is
+	//   https://<tenant>.b2clogin.com/<tenantId-guid>/v2.0/
+	// where <tenantId-guid> is a GUID we don't have at this layer (the
+	// configuration only exposes the tenant subdomain `p.Tenant` and the
+	// user-flow). We therefore validate signature + aud + exp here. To bind
+	// iss strictly, a maintainer can extend the provider configuration with
+	// the tenant GUID and add jwt.WithIssuer(...) below. The signature check
+	// against the JWKS published at this tenant's discovery endpoint, plus
+	// the audience check against the configured ClientID, are enough to
+	// prevent the cross-tenant / cross-app token replay class.
+	idToken, err := jwt.Parse([]byte(rawIdToken),
+		jwt.WithKeySet(keySet),
+		jwt.WithValidate(true),
+		jwt.WithAudience(p.Config.ClientID),
+		jwt.WithAcceptableSkew(60*time.Second),
+	)
+	if err != nil {
+		return "", fmt.Errorf("azuread_b2c: id_token validation failed: %w", err)
+	}
+
+	sub := idToken.Subject()
+	if sub == "" {
+		return "", errors.New("azuread_b2c: id_token has empty sub claim")
+	}
+	return sub, nil
 }

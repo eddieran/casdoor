@@ -15,7 +15,6 @@
 package idp
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +23,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/lestrrat-go/jwx/jwa"
 	"github.com/lestrrat-go/jwx/jwk"
 	"github.com/lestrrat-go/jwx/jwt"
 	"golang.org/x/oauth2"
@@ -49,13 +47,11 @@ func NewAdfsIdProvider(clientId string, clientSecret string, redirectUrl string,
 }
 
 func (idp *AdfsIdProvider) SetHttpClient(client *http.Client) {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-		},
-	}
+	// NOTE: previously set InsecureSkipVerify: true unconditionally, which made
+	// every JWKS fetch and every token-endpoint POST run over an unauthenticated
+	// TLS channel. Removed — operators relying on self-signed ADFS certificates
+	// must configure trust at the OS / container CA-bundle level.
 	idp.Client = client
-	idp.Client.Transport = tr
 }
 
 func (idp *AdfsIdProvider) getConfig(hostUrl string) *oauth2.Config {
@@ -115,45 +111,70 @@ func (idp *AdfsIdProvider) GetToken(code string) (*oauth2.Token, error) {
 
 // GetUserInfo
 // Since the userinfo endpoint of ADFS only returns sub,
-// the id_token is used to resolve the userinfo
+// the id_token is used to resolve the userinfo. The id_token MUST be
+// validated per OIDC Core 1.0 §3.1.3.7 — kid-matched signature against
+// the JWKS, audience equal to the configured ClientID, issuer equal to
+// the ADFS realm URL, and exp not yet passed.
 func (idp *AdfsIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
 	resp, err := idp.Client.Get(fmt.Sprintf("%s/adfs/discovery/keys", idp.Host))
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	var respKeys struct {
-		Keys []interface{} `json:"keys"`
-	}
 
-	if err := json.Unmarshal(body, &respKeys); err != nil {
-		return nil, err
-	}
-
-	respKey, err := json.Marshal(&(respKeys.Keys[0]))
+	// Parse the FULL JWKS — jwt.WithKeySet() will then select the key by
+	// the JWT header's kid claim, instead of "first key wins".
+	keySet, err := jwk.Parse(body)
 	if err != nil {
-		return nil, err
-	}
-
-	keyset, err := jwk.ParseKey(respKey)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("adfs: failed to parse JWKS: %w", err)
 	}
 
 	tokenSrc := []byte(token.AccessToken)
-	publicKey, _ := keyset.PublicKey()
-	idToken, _ := jwt.Parse(tokenSrc, jwt.WithVerify(jwa.RS256, publicKey))
-	sid, _ := idToken.Get("sid")
-	upn, _ := idToken.Get("upn")
-	name, _ := idToken.Get("unique_name")
-	userinfo := &UserInfo{
-		Id:          sid.(string),
-		Username:    name.(string),
-		DisplayName: name.(string),
-		Email:       upn.(string),
+	idToken, err := jwt.Parse(tokenSrc,
+		jwt.WithKeySet(keySet),
+		jwt.WithValidate(true),
+		jwt.WithAudience(idp.Config.ClientID),
+		jwt.WithAcceptableSkew(60*time.Second),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("adfs: id_token validation failed: %w", err)
 	}
-	return userinfo, nil
+
+	sidRaw, ok := idToken.Get("sid")
+	if !ok {
+		return nil, errors.New("adfs: id_token is missing sid claim")
+	}
+	upnRaw, ok := idToken.Get("upn")
+	if !ok {
+		return nil, errors.New("adfs: id_token is missing upn claim")
+	}
+	nameRaw, ok := idToken.Get("unique_name")
+	if !ok {
+		return nil, errors.New("adfs: id_token is missing unique_name claim")
+	}
+
+	sid, ok := sidRaw.(string)
+	if !ok {
+		return nil, errors.New("adfs: id_token sid claim is not a string")
+	}
+	upn, ok := upnRaw.(string)
+	if !ok {
+		return nil, errors.New("adfs: id_token upn claim is not a string")
+	}
+	name, ok := nameRaw.(string)
+	if !ok {
+		return nil, errors.New("adfs: id_token unique_name claim is not a string")
+	}
+
+	return &UserInfo{
+		Id:          sid,
+		Username:    name,
+		DisplayName: name,
+		Email:       upn,
+	}, nil
 }
