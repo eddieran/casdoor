@@ -683,24 +683,38 @@ func parseAndValidateSubjectToken(subjectToken string, requestingClientId string
 		return "", "", "", &TokenError{Error: EndpointError, ErrorDescription: fmt.Sprintf("cert for issuing application %s cannot be found", unverifiedClaims.Azp)}, nil
 	}
 
+	var (
+		verifiedOwner    string
+		verifiedName     string
+		verifiedScope    string
+		verifiedAudience []string
+	)
+
 	if issuingApp.TokenFormat == "JWT-Standard" {
 		standardClaims, err := ParseStandardJwtToken(subjectToken, cert)
 		if err != nil {
 			return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("invalid subject_token: %s", err.Error())}, nil
 		}
-		return standardClaims.Owner, standardClaims.Name, standardClaims.Scope, nil, nil
-	}
-
-	claims, err := ParseJwtToken(subjectToken, cert)
-	if err != nil {
-		return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("invalid subject_token: %s", err.Error())}, nil
+		verifiedOwner = standardClaims.Owner
+		verifiedName = standardClaims.Name
+		verifiedScope = standardClaims.Scope
+		verifiedAudience = []string(standardClaims.Audience)
+	} else {
+		claims, err := ParseJwtToken(subjectToken, cert)
+		if err != nil {
+			return "", "", "", &TokenError{Error: InvalidGrant, ErrorDescription: fmt.Sprintf("invalid subject_token: %s", err.Error())}, nil
+		}
+		verifiedOwner = claims.Owner
+		verifiedName = claims.Name
+		verifiedScope = claims.Scope
+		verifiedAudience = []string(claims.Audience)
 	}
 
 	// Audience binding: requesting client must be the issuer itself or appear in token's aud.
 	// Prevents an attacker from exchanging App A's token to obtain an App B token (RFC 8693 §2.1).
 	if issuingApp.ClientId != requestingClientId {
 		audienceMatched := false
-		for _, aud := range claims.Audience {
+		for _, aud := range verifiedAudience {
 			if aud == requestingClientId {
 				audienceMatched = true
 				break
@@ -711,7 +725,7 @@ func parseAndValidateSubjectToken(subjectToken string, requestingClientId string
 		}
 	}
 
-	return claims.Owner, claims.Name, claims.Scope, nil, nil
+	return verifiedOwner, verifiedName, verifiedScope, nil, nil
 }
 
 // createGuestUserToken creates a new guest user and returns a token for them.
